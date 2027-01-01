@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+import sys
+import time
 from collections.abc import Callable, Mapping
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode
@@ -17,6 +20,16 @@ BASE_URL = (
 
 class CollectionError(RuntimeError):
     """Raised when a complete, trustworthy collection cannot be produced."""
+
+
+class TransientError(CollectionError):
+    """A failure the same request may not hit again a moment later."""
+
+
+# Seconds to wait before each new try of a page. Every failed run whose log was
+# still available on 2027-01-01 had stopped at the first dropped connection,
+# timeout, HTTP 500 or non-JSON reply.
+RETRY_WAITS = (15, 45, 90)
 
 
 JsonFetcher = Callable[[str], Mapping[str, Any]]
@@ -49,6 +62,7 @@ class G2BClient:
         page_size: int = 100,
         timeout: int = 30,
         fetcher: JsonFetcher | None = None,
+        retry_waits: tuple[float, ...] = RETRY_WAITS,
     ) -> None:
         if not service_key.strip():
             raise ValueError("service_key must not be empty")
@@ -61,6 +75,7 @@ class G2BClient:
         self.page_size = page_size
         self.timeout = timeout
         self._fetcher = fetcher or self._fetch_json
+        self._retry_waits = retry_waits
 
     def fetch_window(
         self,
@@ -126,8 +141,17 @@ class G2BClient:
                 "inqryEndDt": end,
             }
         )
-        payload = self._fetcher(f"{BASE_URL}?{query}")
+        payload = self._fetch_with_retry(f"{BASE_URL}?{query}")
         return self._parse_page(payload)
+
+    def _fetch_with_retry(self, url: str) -> Mapping[str, Any]:
+        for wait in self._retry_waits:
+            try:
+                return self._fetcher(url)
+            except TransientError as exc:
+                print(f"{exc}; trying again in {wait}s", file=sys.stderr)
+                time.sleep(wait)
+        return self._fetcher(url)
 
     def _fetch_json(self, url: str) -> Mapping[str, Any]:
         request = Request(url, headers={"User-Agent": "g2b-daily/0.1"})
@@ -135,18 +159,30 @@ class G2BClient:
             with urlopen(request, timeout=self.timeout) as response:
                 raw = response.read()
         except HTTPError as exc:
-            raise CollectionError(
+            error = TransientError if exc.code >= 500 else CollectionError
+            raise error(
                 f"data.go.kr returned HTTP {exc.code} ({_reason_text(exc.reason, self.timeout)})"
             ) from exc
         except URLError as exc:
-            raise CollectionError(
+            raise TransientError(
                 f"data.go.kr request failed ({_reason_text(exc.reason, self.timeout)})"
+            ) from exc
+        except OSError as exc:
+            # urlopen wraps errors while connecting, but not a connection that
+            # drops or times out while the reply is being read.
+            raise TransientError(
+                f"data.go.kr request failed ({_reason_text(exc, self.timeout)})"
+            ) from exc
+        except HTTPException as exc:
+            # Only the name: some of these messages quote the URL and its key.
+            raise TransientError(
+                f"data.go.kr request failed ({type(exc).__name__})"
             ) from exc
 
         try:
             payload = json.loads(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CollectionError("data.go.kr returned a non-JSON response") from exc
+            raise TransientError("data.go.kr returned a non-JSON response") from exc
         if not isinstance(payload, Mapping):
             raise CollectionError("data.go.kr returned an unexpected JSON root")
         return payload
